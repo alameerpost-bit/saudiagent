@@ -36,9 +36,10 @@ function makeContext(db) {
     },
   };
   const ctx = {
+    alarmCalls: [],
     storage: {
       sql,
-      setAlarm: async () => {},
+      setAlarm: async (time) => ctx.alarmCalls.push(time),
       deleteAlarm: async () => {},
     },
     blockConcurrencyWhile(callback) {
@@ -80,8 +81,8 @@ function currentRiyadhDateKey(date = new Date()) {
   return `${values.year}-${values.month}-${values.day}`;
 }
 
-function previousDateKey(dateKey) {
-  return new Date(Date.parse(`${dateKey}T00:00:00Z`) - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+function addDateDays(dateKey, delta) {
+  return new Date(Date.parse(`${dateKey}T00:00:00Z`) + delta * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
 }
 
 async function makeMigratedState(db, env = {}) {
@@ -91,7 +92,7 @@ async function makeMigratedState(db, env = {}) {
   return state;
 }
 
-test("migrates old rows, prunes prior Riyadh dates, and retains today's task rows", async () => {
+test("preserves one active monitor per task and suppresses a new run until the old alert path is handled", async () => {
   const db = new DatabaseSync(":memory:");
   seedLegacyRows(db, "2026-01-01", "2026-12-07");
   const state = await makeMigratedState(db);
@@ -99,33 +100,73 @@ test("migrates old rows, prunes prior Riyadh dates, and retains today's task row
   const columns = db.prepare("PRAGMA table_info(dispatches)").all().map((column) => column.name);
   assert.ok(columns.includes("riyadh_date"));
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 680);
-  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches WHERE riyadh_date = ''").get().count, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches WHERE riyadh_date IS NULL").get().count, 680);
+  assert.doesNotMatch(sourceText, /UPDATE dispatches\s+SET riyadh_date/);
 
-  assert.equal(state.claim("morning-review:2026-12-07", 1_796_716_800_000, 30_000), true);
+  const firstClaim = await state.claim("morning-review:2026-12-07", 1_796_716_800_000, 30_000);
+  assert.equal(firstClaim.claimed, true);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 581);
+  const duplicateClaim = await state.claim("morning-review:2026-12-07", 1_796_716_800_001, 30_000);
+  assert.deepEqual(duplicateClaim, { claimed: false, reason: "claim_in_flight" });
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 581);
+
   state.complete("morning-review:2026-12-07", "accepted", 1_796_716_800_000, "{}");
-  assert.equal(state.claim("morning-review:2026-12-07", 1_796_716_800_001, 30_000), false);
-  assert.equal(state.claim("closing-signals:2026-12-07", 1_796_716_800_002, 30_000), true);
+  const otherTask = await state.claim("closing-signals:2026-12-07", 1_796_716_800_002, 30_000);
+  assert.equal(otherTask.claimed, true);
+  state.complete("closing-signals:2026-12-07", "accepted", 1_796_716_800_002, "{}");
+  const activateBacklog = db.prepare(
+    "UPDATE dispatches SET status = 'accepted', updated_at = ?, lease_until = 0, detail = NULL, riyadh_date = ? WHERE run_key = ?",
+  );
+  activateBacklog.run(1_796_544_000_000, "2026-12-05", "morning-review:2026-12-05");
+  activateBacklog.run(1_796_630_400_000, "2026-12-06", "morning-review:2026-12-06");
+  assert.deepEqual(state.activeRows().map((row) => row.run_key), [
+    "morning-review:2026-12-05",
+    "closing-signals:2026-12-07",
+  ]);
 
-  const rows = db.prepare("SELECT run_key, riyadh_date FROM dispatches ORDER BY run_key").all();
-  assert.equal(rows.length, 2);
-  assert.deepEqual(rows.map((row) => row.riyadh_date), ["2026-12-07", "2026-12-07"]);
-  assert.equal(state.activeRows().length, 1);
+  const nextDateAttempt = await state.claim("morning-review:2026-12-08", 1_796_803_200_000, 30_000);
+  assert.deepEqual(nextDateAttempt, {
+    claimed: false,
+    reason: "previous_monitor_pending",
+    previousRunKey: "morning-review:2026-12-05",
+  });
+  assert.equal(state.ctx.alarmCalls.length, 1);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches WHERE run_key = ?").get("morning-review:2026-12-08").count, 0);
+  assert.equal(db.prepare("SELECT status FROM dispatches WHERE run_key = ?").get("morning-review:2026-12-07").status, "accepted");
+  assert.ok(state.activeRows().length <= 2);
 
-  assert.equal(state.claim("morning-review:2026-12-08", 1_796_803_200_000, 30_000), true);
-  const nextDayRows = db.prepare("SELECT run_key, riyadh_date, status FROM dispatches ORDER BY riyadh_date, run_key").all();
-  assert.equal(nextDayRows.length, 2);
-  assert.deepEqual(nextDayRows.map((row) => row.riyadh_date), ["2026-12-07", "2026-12-08"]);
-  assert.equal(nextDayRows.find((row) => row.riyadh_date === "2026-12-07").status, "accepted");
-  assert.equal(nextDayRows.find((row) => row.riyadh_date === "2026-12-08").run_key, "morning-review:2026-12-08");
+  state.complete("morning-review:2026-12-05", "completed_success", 1_796_803_200_000, "{}");
+  const middleBacklogAttempt = await state.claim("morning-review:2026-12-08", 1_796_803_200_001, 30_000);
+  assert.deepEqual(middleBacklogAttempt, {
+    claimed: false,
+    reason: "previous_monitor_pending",
+    previousRunKey: "morning-review:2026-12-06",
+  });
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches WHERE run_key = ?").get("morning-review:2026-12-08").count, 0);
+
+  state.complete("morning-review:2026-12-06", "completed_success", 1_796_803_200_001, "{}");
+  const latestBacklogAttempt = await state.claim("morning-review:2026-12-08", 1_796_803_200_002, 30_000);
+  assert.deepEqual(latestBacklogAttempt, {
+    claimed: false,
+    reason: "previous_monitor_pending",
+    previousRunKey: "morning-review:2026-12-07",
+  });
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches WHERE run_key = ?").get("morning-review:2026-12-08").count, 0);
+
+  state.complete("morning-review:2026-12-07", "completed_success", 1_796_803_200_001, "{}");
+  const resumedClaim = await state.claim("morning-review:2026-12-08", 1_796_803_200_003, 30_000);
+  assert.equal(resumedClaim.claimed, true);
+  assert.equal(db.prepare("SELECT status FROM dispatches WHERE run_key = ?").get("morning-review:2026-12-08").status, "in_flight");
 
   db.close();
 });
 
-test("preserves an old active row until its timeout alerts are dispatched", async () => {
+test("keeps a prior-date failure row through timeout alert requests and prunes it on the next day", async () => {
   const db = new DatabaseSync(":memory:");
   const state = await makeMigratedState(db, { GH_TOKEN: "local-test-token" });
   const today = currentRiyadhDateKey();
-  const yesterday = previousDateKey(today);
+  const yesterday = addDateDays(today, -1);
+  const tomorrow = addDateDays(today, 1);
   const now = Date.now();
   const acceptedAt = new Date(now - 7 * 60 * 60 * 1000).toISOString();
   const runKey = `closing-signals:${yesterday}`;
@@ -143,7 +184,7 @@ test("preserves an old active row until its timeout alerts are dispatched", asyn
   insert.run(runKey, "accepted", now - 7 * 60 * 60 * 1000, 0, JSON.stringify(detail), yesterday);
   insert.run(`morning-review:${yesterday}`, "completed_success", now, 0, null, yesterday);
 
-  state.pruneOldDispatches(today);
+  assert.equal(state.pruneOldDispatches(today), 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 1);
   assert.equal(db.prepare("SELECT status FROM dispatches WHERE run_key = ?").get(runKey).status, "accepted");
 
@@ -166,43 +207,55 @@ test("preserves an old active row until its timeout alerts are dispatched", asyn
   assert.deepEqual(calls.map((call) => call.method), ["GET", "POST", "POST"]);
   assert.ok(calls[1].url.includes("schedule-watchdog.yml/dispatches"));
   assert.ok(calls[2].url.includes("schedule-watchdog.yml/dispatches"));
+  assert.equal(db.prepare("SELECT status FROM dispatches WHERE run_key = ?").get(runKey).status, "monitor_timeout");
+  assert.equal(state.pruneOldDispatches(today), 0);
+  assert.equal(state.pruneOldDispatches(tomorrow), 1);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 0);
   db.close();
 });
 
-test("creates query indexes and prunes terminal rows using the date index", async () => {
+test("uses query indexes and limits legacy cleanup to 100 rows per Riyadh date", async () => {
   const db = new DatabaseSync(":memory:");
-  seedLegacyRows(db, "2026-11-01", "2026-12-07");
+  seedLegacyRows(db, "2026-09-01", "2026-12-07");
   const state = await makeMigratedState(db);
 
   const indexes = db.prepare("PRAGMA index_list(dispatches)").all().map((index) => index.name);
-  assert.ok(indexes.includes("dispatches_by_status"));
-  assert.ok(indexes.includes("dispatches_by_riyadh_date"));
+  assert.ok(indexes.includes("dispatches_active_by_run_key"));
+  assert.ok(indexes.includes("dispatches_terminal_by_riyadh_date"));
+  assert.ok(indexes.includes("dispatches_legacy_terminal_by_date"));
 
   const activePlan = db.prepare(`
     EXPLAIN QUERY PLAN
-    SELECT run_key, status, updated_at, lease_until, detail
-    FROM dispatches
-    WHERE status IN (?, ?, ?, ?, ?)
-  `).all("accepted", "waiting_for_run", "queued", "in_progress", "monitor_error");
-  assert.ok(activePlan.some((row) => String(row.detail).includes("dispatches_by_status")));
+    SELECT run_key, status, updated_at, lease_until, detail, riyadh_date
+    FROM dispatches INDEXED BY dispatches_active_by_run_key
+    WHERE run_key >= ? AND run_key < ?
+      AND status IN ('accepted', 'waiting_for_run', 'queued', 'in_progress', 'monitor_error')
+    ORDER BY run_key LIMIT 1
+  `).all("morning-review:", "morning-review;");
+  assert.ok(activePlan.some((row) => String(row.detail).includes("dispatches_active_by_run_key")));
 
-  const datePlan = db.prepare(`
-    EXPLAIN QUERY PLAN DELETE FROM dispatches
-    WHERE riyadh_date < ? AND status NOT IN (?, ?, ?, ?, ?)
-  `).all("2026-12-07", "accepted", "waiting_for_run", "queued", "in_progress", "monitor_error");
-  assert.ok(datePlan.some((row) => String(row.detail).includes("dispatches_by_riyadh_date")));
+  const datedPlan = db.prepare(`
+    EXPLAIN QUERY PLAN SELECT run_key FROM dispatches INDEXED BY dispatches_terminal_by_riyadh_date
+    WHERE riyadh_date < ?
+      AND status NOT IN ('accepted', 'waiting_for_run', 'queued', 'in_progress', 'monitor_error') LIMIT ?
+  `).all("2026-12-07", 100);
+  assert.ok(datedPlan.some((row) => String(row.detail).includes("dispatches_terminal_by_riyadh_date")));
 
-  const alarmStart = sourceText.indexOf("async alarm() {");
-  const alarmBody = sourceText.slice(alarmStart, sourceText.indexOf("\n  }\n}", alarmStart));
-  const pruneOffsets = [...alarmBody.matchAll(/this\.pruneOldDispatches\(dateKey\)/g)].map((match) => match.index);
-  assert.equal(pruneOffsets.length, 2);
-  assert.ok(pruneOffsets[0] < alarmBody.indexOf("const rows = this.activeRows()"));
-  assert.ok(pruneOffsets[1] > alarmBody.indexOf("for (const row of rows)"));
-  assert.match(sourceText, /CREATE INDEX IF NOT EXISTS dispatches_by_status ON dispatches\(status\)/);
-  assert.match(sourceText, /CREATE INDEX IF NOT EXISTS dispatches_by_riyadh_date ON dispatches\(riyadh_date\)/);
+  const legacyPlan = db.prepare(`
+    EXPLAIN QUERY PLAN SELECT run_key FROM dispatches INDEXED BY dispatches_legacy_terminal_by_date
+    WHERE riyadh_date IS NULL AND substr(run_key, -10) < ?
+      AND status NOT IN ('accepted', 'waiting_for_run', 'queued', 'in_progress', 'monitor_error') LIMIT ?
+  `).all("2026-12-07", 100);
+  assert.ok(legacyPlan.some((row) => String(row.detail).includes("dispatches_legacy_terminal_by_date")));
 
-  state.pruneOldDispatches("2026-12-07");
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 194);
+  assert.equal(state.pruneOldDispatches("2026-12-07"), 100);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 94);
+  assert.equal(state.pruneOldDispatches("2026-12-07"), 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 94);
+  assert.equal(state.pruneOldDispatches("2026-12-08"), 94);
   assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 0);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM scheduler_meta").get().count, 1);
+
   db.close();
 });

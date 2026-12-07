@@ -10,6 +10,8 @@ const LONG_RUNNING_ALERT_MS = 60 * 60 * 1000;
 const MONITOR_ERROR_ALERT_MS = 15 * 60 * 1000;
 const MAX_MONITOR_MS = 6 * 60 * 60 * 1000;
 const ACTIVE_STATUSES = ["accepted", "waiting_for_run", "queued", "in_progress", "monitor_error"];
+const ACTIVE_STATUS_SQL = ACTIVE_STATUSES.map((status) => `'${status}'`).join(", ");
+const MAX_PRUNE_ROWS_PER_DAY = 100;
 
 const TASKS = {
   morning: {
@@ -201,27 +203,44 @@ export class SchedulerState extends DurableObject {
       if (!columns.has("riyadh_date")) {
         ctx.storage.sql.exec("ALTER TABLE dispatches ADD COLUMN riyadh_date TEXT");
       }
+      ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS scheduler_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
       ctx.storage.sql.exec(`
-        UPDATE dispatches
-        SET riyadh_date = COALESCE(date(substr(run_key, -10)), '')
-        WHERE riyadh_date IS NULL
+        CREATE INDEX IF NOT EXISTS dispatches_active_by_run_key ON dispatches(run_key)
+        WHERE status IN (${ACTIVE_STATUS_SQL})
       `);
-      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS dispatches_by_status ON dispatches(status)");
-      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS dispatches_by_riyadh_date ON dispatches(riyadh_date)");
+      ctx.storage.sql.exec(`
+        CREATE INDEX IF NOT EXISTS dispatches_terminal_by_riyadh_date ON dispatches(riyadh_date)
+        WHERE status NOT IN (${ACTIVE_STATUS_SQL})
+      `);
+      ctx.storage.sql.exec(`
+        CREATE INDEX IF NOT EXISTS dispatches_legacy_terminal_by_date ON dispatches(substr(run_key, -10))
+        WHERE riyadh_date IS NULL AND status NOT IN (${ACTIVE_STATUS_SQL})
+      `);
     });
   }
 
-  claim(runKey, now, leaseMs) {
+  async claim(runKey, now, leaseMs) {
     const dateKey = runKey.slice(-10);
     this.pruneOldDispatches(dateKey);
+    const taskPrefix = runKey.slice(0, -10);
+    const previousActive = this.activeRows().find((row) =>
+      row.run_key.startsWith(taskPrefix)
+      && row.run_key !== runKey
+      && (row.riyadh_date ?? row.run_key.slice(-10)) < dateKey
+    );
+    if (previousActive) {
+      await this.ctx.storage.setAlarm(now + STATUS_POLL_MS);
+      return { claimed: false, reason: "previous_monitor_pending", previousRunKey: previousActive.run_key };
+    }
+
     const rows = this.ctx.storage.sql
       .exec("SELECT status, lease_until FROM dispatches WHERE run_key = ?", runKey)
       .toArray();
     const current = rows[0];
     if (current?.status === "in_flight") {
-      if (current.lease_until > now) return false;
+      if (current.lease_until > now) return { claimed: false, reason: "claim_in_flight" };
     } else if (current && !["failed", "dispatch_failed"].includes(current.status)) {
-      return false;
+      return { claimed: false, reason: "already_claimed" };
     }
 
     this.ctx.storage.sql.exec(
@@ -233,7 +252,7 @@ export class SchedulerState extends DurableObject {
          riyadh_date = excluded.riyadh_date`,
       runKey, now, now + leaseMs, dateKey,
     );
-    return true;
+    return { claimed: true, reason: "claimed" };
   }
 
   complete(runKey, status, now, detail = null) {
@@ -258,24 +277,66 @@ export class SchedulerState extends DurableObject {
   }
 
   activeRows() {
-    const placeholders = ACTIVE_STATUSES.map(() => "?").join(", ");
-    return this.ctx.storage.sql
-      .exec(`SELECT run_key, status, updated_at, lease_until, detail FROM dispatches WHERE status IN (${placeholders})`, ...ACTIVE_STATUSES)
-      .toArray();
+    const rows = [];
+    for (const task of Object.values(TASKS)) {
+      const lowerBound = `${task.key}:`;
+      const upperBound = `${task.key};`;
+      // Run keys end in an ISO date. The partial index skips terminal history;
+      // selecting the oldest active row per task preserves backlog without an unbounded scan.
+      rows.push(...this.ctx.storage.sql.exec(
+        `SELECT run_key, status, updated_at, lease_until, detail, riyadh_date
+         FROM dispatches INDEXED BY dispatches_active_by_run_key
+         WHERE run_key >= ? AND run_key < ? AND status IN (${ACTIVE_STATUS_SQL})
+         ORDER BY run_key LIMIT 1`,
+        lowerBound,
+        upperBound,
+      ).toArray());
+    }
+    return rows;
   }
 
   pruneOldDispatches(dateKey) {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
       throw new Error("Invalid Riyadh date for dispatch retention.");
     }
-    const activePlaceholders = ACTIVE_STATUSES.map(() => "?").join(", ");
-    this.ctx.storage.sql.exec(
-      `DELETE FROM dispatches
-       WHERE riyadh_date < ?
-         AND status NOT IN (${activePlaceholders})`,
+    const alreadyPruned = this.ctx.storage.sql
+      .exec("SELECT value FROM scheduler_meta WHERE key = ?", "last_retention_prune_date")
+      .toArray()[0]?.value;
+    if (alreadyPruned === dateKey) return 0;
+
+    const dated = this.ctx.storage.sql.exec(
+      `SELECT run_key FROM dispatches INDEXED BY dispatches_terminal_by_riyadh_date
+       WHERE riyadh_date < ? AND status NOT IN (${ACTIVE_STATUS_SQL})
+       LIMIT ?`,
       dateKey,
-      ...ACTIVE_STATUSES,
+      MAX_PRUNE_ROWS_PER_DAY,
+    ).toArray();
+    const remaining = MAX_PRUNE_ROWS_PER_DAY - dated.length;
+    const legacy = remaining > 0
+      ? this.ctx.storage.sql.exec(
+        `SELECT run_key FROM dispatches INDEXED BY dispatches_legacy_terminal_by_date
+         WHERE riyadh_date IS NULL
+           AND substr(run_key, -10) < ?
+           AND status NOT IN (${ACTIVE_STATUS_SQL})
+         LIMIT ?`,
+        dateKey,
+        remaining,
+      ).toArray()
+      : [];
+    const runKeys = [...dated, ...legacy].map((row) => row.run_key);
+
+    // Mark the daily budget before deletion so a failed delete cannot trigger another batch today.
+    this.ctx.storage.sql.exec(
+      `INSERT INTO scheduler_meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      "last_retention_prune_date",
+      dateKey,
     );
+    if (runKeys.length > 0) {
+      const placeholders = runKeys.map(() => "?").join(", ");
+      this.ctx.storage.sql.exec(`DELETE FROM dispatches WHERE run_key IN (${placeholders})`, ...runKeys);
+    }
+    return runKeys.length;
   }
 
   async persistMonitor(runKey, status, detail, now = Date.now()) {
@@ -319,8 +380,6 @@ export class SchedulerState extends DurableObject {
 
   async alarm() {
     const now = Date.now();
-    const dateKey = riyadhDateKey(riyadhParts(new Date(now)));
-    this.pruneOldDispatches(dateKey);
     const rows = this.activeRows();
 
     for (const row of rows) {
@@ -415,7 +474,6 @@ export class SchedulerState extends DurableObject {
       }
     }
 
-    this.pruneOldDispatches(dateKey);
     if (this.activeRows().length > 0) {
       await this.ctx.storage.setAlarm(Date.now() + STATUS_POLL_MS);
     } else {
@@ -471,10 +529,17 @@ async function runScheduled(env, scheduledTime) {
   const runKey = runKeyFor(task, dateKey);
   const state = env.SCHEDULER_STATE.getByName(STATE_OBJECT_NAME);
   const now = Date.now();
-  const claimed = await state.claim(runKey, now, 30 * 60 * 1000);
+  const claim = await state.claim(runKey, now, 30 * 60 * 1000);
 
-  if (!claimed) {
-    console.log(JSON.stringify({ event: "duplicate_dispatch_suppressed", task: task.key, riyadh_date: dateKey }));
+  if (!claim.claimed) {
+    const previousPending = claim.reason === "previous_monitor_pending";
+    console.warn(JSON.stringify({
+      event: previousPending ? "dispatch_blocked_by_previous_monitor" : "duplicate_dispatch_suppressed",
+      task: task.key,
+      riyadh_date: dateKey,
+      previous_run_key: claim.previousRunKey ?? null,
+      action: previousPending ? "monitor_alarm_rescheduled_for_watchdog_fallback" : "skipped",
+    }));
     return;
   }
 
