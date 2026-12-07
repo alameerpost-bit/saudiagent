@@ -14,13 +14,16 @@ This repository is the sole active project. “Saudi Trading Agent” is not a s
 
 GitHub Actions discovers workflows under `.github/workflows/`. The active workflows are:
 
-| Workflow | Current UTC schedule | Riyadh time | Purpose |
+| Workflow | Trigger | Riyadh time | Purpose |
 |---|---:|---:|---|
-| `daily.yml` | 13:15, Sun–Thu | 16:15 | Generate closing-session recommendations |
-| `morning-review.yml` | 07:15, Sun–Thu | 10:15 | Review previous recommendations |
+| `daily.yml` | Cloudflare dispatch at 13:15 UTC, Sun–Thu | 16:15 | Generate closing-session recommendations |
+| `morning-review.yml` | Cloudflare dispatch at 07:15 UTC, Sun–Thu | 10:15 | Review previous recommendations |
 | `schedule-watchdog.yml` | 13:30, Sun–Thu | 16:30 | Detect missing/failed daily execution and alert/dispatch fallback |
+| `schedule-review-watchdog.yml` | 07:45, Sun–Thu | 10:45 | Scheduled morning-review watchdog invocation |
 | `tests.yml` | push / pull request | — | Run unit tests |
 | `backtest.yml` | manual | — | Run historical strategy evaluation |
+
+The Cloudflare Worker dispatches the primary morning and closing workflows; their GitHub `schedule` triggers are disabled to avoid duplicate runs. The GitHub watchdog workflows and schedules remain unchanged and separate from the primary scheduler.
 
 The top-level `github/workflows/` directory is a legacy copy, not a GitHub Actions discovery path. Do not delete or modify it until its history and external references are reviewed. Its YAML files do not create active schedules.
 
@@ -83,7 +86,7 @@ adapter and an explicit integration into the production path.
 - Any future order requires a fresh risk check and explicit user approval for that exact order. Execution remains disabled by default.
 
 ## Non-negotiable operating rules
-- Preserve existing daily and morning workflow schedules during foundation work.
+- Use Cloudflare as the primary scheduler for the daily and morning workflows; keep the existing GitHub watchdog schedules separate from those primary jobs.
 - Every recommendation must disclose provider, exchange timestamp, retrieval timestamp, and delayed/real-time status.
 - Suppress actionable entry recommendations when required data is unavailable, stale, inconsistent, or below configured coverage.
 - Distinguish a watchlist candidate, technical setup, recommendation, and executable order.
