@@ -1,26 +1,39 @@
 {
   "schema_version": 2,
-  "session_date": "2026-12-03",
-  "generated_at": "2026-12-03T18:51:05.013539+03:00",
+  "session_date": "2026-12-07",
+  "generated_at": "2026-12-07T17:43:18.656336+03:00",
   "source": "daily_close_recommendations",
   "generation_status": "success",
-  "run_id": "47143434964",
+  "run_id": "47845171255",
   "run_attempt": 1,
-  "commit_sha": "dd2b5504f0ce360b1b6c437690ac2462fcd2e269",
-  "recommendation_count": 1,
+  "commit_sha": "4fa5678475f7cce1523e70de8c6abaf9222d4ae6",
+  "recommendation_count": 2,
   "signals": [
     {
       "code": "2082",
       "name": "شركة أكوا باور",
-      "entry": 170.5,
-      "stop": 162.02857535226005,
-      "target": 183.20713697160994,
-      "rsi": 58.65723676690383,
-      "date": "2026-12-03",
+      "entry": 173.0,
+      "stop": 164.52857535226005,
+      "target": 185.70713697160994,
+      "rsi": 65.4275272176739,
+      "date": "2026-12-07",
       "shares": 1,
-      "value": 170.5,
-      "risk": 9.202997679224495,
-      "commitment": 170.8753046
+      "value": 173.0,
+      "risk": 9.21399767922449,
+      "commitment": 173.3808076
+    },
+    {
+      "code": "1010",
+      "name": "بنك الرياض",
+      "entry": 20.77,
+      "stop": 20.18714314052037,
+      "target": 21.644285289219447,
+      "rsi": 57.964621188464754,
+      "date": "2026-12-07",
+      "shares": 1,
+      "value": 20.77,
+      "risk": 0.6729632738170075,
+      "commitment": 20.815718924
     }
   ]
 }
