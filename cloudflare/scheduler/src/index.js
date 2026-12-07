@@ -191,13 +191,29 @@ export class SchedulerState extends DurableObject {
           status TEXT NOT NULL,
           updated_at INTEGER NOT NULL,
           lease_until INTEGER NOT NULL,
-          detail TEXT
+          detail TEXT,
+          riyadh_date TEXT
         )
       `);
+      const columns = new Set(
+        ctx.storage.sql.exec("PRAGMA table_info(dispatches)").toArray().map((column) => column.name),
+      );
+      if (!columns.has("riyadh_date")) {
+        ctx.storage.sql.exec("ALTER TABLE dispatches ADD COLUMN riyadh_date TEXT");
+      }
+      ctx.storage.sql.exec(`
+        UPDATE dispatches
+        SET riyadh_date = COALESCE(date(substr(run_key, -10)), '')
+        WHERE riyadh_date IS NULL
+      `);
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS dispatches_by_status ON dispatches(status)");
+      ctx.storage.sql.exec("CREATE INDEX IF NOT EXISTS dispatches_by_riyadh_date ON dispatches(riyadh_date)");
     });
   }
 
   claim(runKey, now, leaseMs) {
+    const dateKey = runKey.slice(-10);
+    this.pruneOldDispatches(dateKey);
     const rows = this.ctx.storage.sql
       .exec("SELECT status, lease_until FROM dispatches WHERE run_key = ?", runKey)
       .toArray();
@@ -209,12 +225,13 @@ export class SchedulerState extends DurableObject {
     }
 
     this.ctx.storage.sql.exec(
-      `INSERT INTO dispatches (run_key, status, updated_at, lease_until, detail)
-       VALUES (?, 'in_flight', ?, ?, NULL)
+      `INSERT INTO dispatches (run_key, status, updated_at, lease_until, detail, riyadh_date)
+       VALUES (?, 'in_flight', ?, ?, NULL, ?)
        ON CONFLICT(run_key) DO UPDATE SET
          status = 'in_flight', updated_at = excluded.updated_at,
-         lease_until = excluded.lease_until, detail = NULL`,
-      runKey, now, now + leaseMs,
+         lease_until = excluded.lease_until, detail = NULL,
+         riyadh_date = excluded.riyadh_date`,
+      runKey, now, now + leaseMs, dateKey,
     );
     return true;
   }
@@ -245,6 +262,13 @@ export class SchedulerState extends DurableObject {
     return this.ctx.storage.sql
       .exec(`SELECT run_key, status, updated_at, lease_until, detail FROM dispatches WHERE status IN (${placeholders})`, ...ACTIVE_STATUSES)
       .toArray();
+  }
+
+  pruneOldDispatches(dateKey) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
+      throw new Error("Invalid Riyadh date for dispatch retention.");
+    }
+    this.ctx.storage.sql.exec("DELETE FROM dispatches WHERE riyadh_date < ?", dateKey);
   }
 
   async persistMonitor(runKey, status, detail, now = Date.now()) {
@@ -287,8 +311,10 @@ export class SchedulerState extends DurableObject {
   }
 
   async alarm() {
-    const rows = this.activeRows();
     const now = Date.now();
+    const dateKey = riyadhDateKey(riyadhParts(new Date(now)));
+    this.pruneOldDispatches(dateKey);
+    const rows = this.activeRows();
 
     for (const row of rows) {
       const detail = parseDetail(row.detail);
