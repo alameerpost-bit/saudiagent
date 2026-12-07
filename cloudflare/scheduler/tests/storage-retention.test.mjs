@@ -69,14 +69,29 @@ function seedLegacyRows(db, firstDate, currentDate) {
   }
 }
 
-async function makeMigratedState(db) {
+function currentRiyadhDateKey(date = new Date()) {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Riyadh",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(date);
+  const values = Object.fromEntries(parts.filter((part) => part.type !== "literal").map((part) => [part.type, part.value]));
+  return `${values.year}-${values.month}-${values.day}`;
+}
+
+function previousDateKey(dateKey) {
+  return new Date(Date.parse(`${dateKey}T00:00:00Z`) - 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+}
+
+async function makeMigratedState(db, env = {}) {
   const ctx = makeContext(db);
-  const state = new SchedulerState(ctx, {});
+  const state = new SchedulerState(ctx, env);
   await ctx.ready;
   return state;
 }
 
-test("migrates old rows, prunes prior Riyadh dates, and retains at most today's two task rows", async () => {
+test("migrates old rows, prunes prior Riyadh dates, and retains today's task rows", async () => {
   const db = new DatabaseSync(":memory:");
   seedLegacyRows(db, "2026-01-01", "2026-12-07");
   const state = await makeMigratedState(db);
@@ -97,15 +112,65 @@ test("migrates old rows, prunes prior Riyadh dates, and retains at most today's 
   assert.equal(state.activeRows().length, 1);
 
   assert.equal(state.claim("morning-review:2026-12-08", 1_796_803_200_000, 30_000), true);
-  const nextDayRows = db.prepare("SELECT run_key, riyadh_date FROM dispatches").all();
-  assert.equal(nextDayRows.length, 1);
-  assert.equal(nextDayRows[0].run_key, "morning-review:2026-12-08");
-  assert.equal(nextDayRows[0].riyadh_date, "2026-12-08");
+  const nextDayRows = db.prepare("SELECT run_key, riyadh_date, status FROM dispatches ORDER BY riyadh_date, run_key").all();
+  assert.equal(nextDayRows.length, 2);
+  assert.deepEqual(nextDayRows.map((row) => row.riyadh_date), ["2026-12-07", "2026-12-08"]);
+  assert.equal(nextDayRows.find((row) => row.riyadh_date === "2026-12-07").status, "accepted");
+  assert.equal(nextDayRows.find((row) => row.riyadh_date === "2026-12-08").run_key, "morning-review:2026-12-08");
 
   db.close();
 });
 
-test("creates query indexes and expires old dates before alarm scans active rows", async () => {
+test("preserves an old active row until its timeout alerts are dispatched", async () => {
+  const db = new DatabaseSync(":memory:");
+  const state = await makeMigratedState(db, { GH_TOKEN: "local-test-token" });
+  const today = currentRiyadhDateKey();
+  const yesterday = previousDateKey(today);
+  const now = Date.now();
+  const acceptedAt = new Date(now - 7 * 60 * 60 * 1000).toISOString();
+  const runKey = `closing-signals:${yesterday}`;
+  const detail = {
+    runKey,
+    taskKey: "closing-signals",
+    workflow: "daily.yml",
+    alertWorkflow: "schedule-watchdog.yml",
+    acceptedAt,
+    alerts: {},
+  };
+  const insert = db.prepare(
+    "INSERT INTO dispatches (run_key, status, updated_at, lease_until, detail, riyadh_date) VALUES (?, ?, ?, ?, ?, ?)",
+  );
+  insert.run(runKey, "accepted", now - 7 * 60 * 60 * 1000, 0, JSON.stringify(detail), yesterday);
+  insert.run(`morning-review:${yesterday}`, "completed_success", now, 0, null, yesterday);
+
+  state.pruneOldDispatches(today);
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 1);
+  assert.equal(db.prepare("SELECT status FROM dispatches WHERE run_key = ?").get(runKey).status, "accepted");
+
+  const calls = [];
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (input, init = {}) => {
+    const method = init.method ?? "GET";
+    calls.push({ method, url: String(input) });
+    if (method === "GET") {
+      return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+    }
+    return new Response(null, { status: 204 });
+  };
+  try {
+    await state.alarm();
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.deepEqual(calls.map((call) => call.method), ["GET", "POST", "POST"]);
+  assert.ok(calls[1].url.includes("schedule-watchdog.yml/dispatches"));
+  assert.ok(calls[2].url.includes("schedule-watchdog.yml/dispatches"));
+  assert.equal(db.prepare("SELECT COUNT(*) AS count FROM dispatches").get().count, 0);
+  db.close();
+});
+
+test("creates query indexes and prunes terminal rows using the date index", async () => {
   const db = new DatabaseSync(":memory:");
   seedLegacyRows(db, "2026-11-01", "2026-12-07");
   const state = await makeMigratedState(db);
@@ -122,12 +187,18 @@ test("creates query indexes and expires old dates before alarm scans active rows
   `).all("accepted", "waiting_for_run", "queued", "in_progress", "monitor_error");
   assert.ok(activePlan.some((row) => String(row.detail).includes("dispatches_by_status")));
 
-  const datePlan = db.prepare("EXPLAIN QUERY PLAN DELETE FROM dispatches WHERE riyadh_date < ?").all("2026-12-07");
+  const datePlan = db.prepare(`
+    EXPLAIN QUERY PLAN DELETE FROM dispatches
+    WHERE riyadh_date < ? AND status NOT IN (?, ?, ?, ?, ?)
+  `).all("2026-12-07", "accepted", "waiting_for_run", "queued", "in_progress", "monitor_error");
   assert.ok(datePlan.some((row) => String(row.detail).includes("dispatches_by_riyadh_date")));
 
   const alarmStart = sourceText.indexOf("async alarm() {");
   const alarmBody = sourceText.slice(alarmStart, sourceText.indexOf("\n  }\n}", alarmStart));
-  assert.ok(alarmBody.indexOf("this.pruneOldDispatches(dateKey)") < alarmBody.indexOf("const rows = this.activeRows()"));
+  const pruneOffsets = [...alarmBody.matchAll(/this\.pruneOldDispatches\(dateKey\)/g)].map((match) => match.index);
+  assert.equal(pruneOffsets.length, 2);
+  assert.ok(pruneOffsets[0] < alarmBody.indexOf("const rows = this.activeRows()"));
+  assert.ok(pruneOffsets[1] > alarmBody.indexOf("for (const row of rows)"));
   assert.match(sourceText, /CREATE INDEX IF NOT EXISTS dispatches_by_status ON dispatches\(status\)/);
   assert.match(sourceText, /CREATE INDEX IF NOT EXISTS dispatches_by_riyadh_date ON dispatches\(riyadh_date\)/);
 

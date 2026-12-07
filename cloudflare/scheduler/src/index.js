@@ -268,7 +268,14 @@ export class SchedulerState extends DurableObject {
     if (!/^\d{4}-\d{2}-\d{2}$/.test(dateKey)) {
       throw new Error("Invalid Riyadh date for dispatch retention.");
     }
-    this.ctx.storage.sql.exec("DELETE FROM dispatches WHERE riyadh_date < ?", dateKey);
+    const activePlaceholders = ACTIVE_STATUSES.map(() => "?").join(", ");
+    this.ctx.storage.sql.exec(
+      `DELETE FROM dispatches
+       WHERE riyadh_date < ?
+         AND status NOT IN (${activePlaceholders})`,
+      dateKey,
+      ...ACTIVE_STATUSES,
+    );
   }
 
   async persistMonitor(runKey, status, detail, now = Date.now()) {
@@ -408,6 +415,7 @@ export class SchedulerState extends DurableObject {
       }
     }
 
+    this.pruneOldDispatches(dateKey);
     if (this.activeRows().length > 0) {
       await this.ctx.storage.setAlarm(Date.now() + STATUS_POLL_MS);
     } else {
