@@ -1,12 +1,15 @@
 name: Daily signals
 run-name: Daily signals ${{ inputs.watchdog_fallback && 'watchdog-fallback' || 'scheduled-or-manual' }}
 on:
-  schedule:
-    - cron: "15 13 * * 0-4"  # 16:15 بتوقيت الرياض، الأحد-الخميس (UTC)
   workflow_dispatch:
     inputs:
       watchdog_fallback:
         description: "Started by the schedule watchdog"
+        required: false
+        type: boolean
+        default: false
+      cloudflare_scheduled:
+        description: "Started by the Cloudflare external scheduler"
         required: false
         type: boolean
         default: false
@@ -35,7 +38,7 @@ jobs:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           SAHMK_API_KEY: ${{ secrets.SAHMK_API_KEY }}
-          SAUDI_AGENT_ALLOW_LATE_RUN: ${{ github.event_name == 'schedule' || inputs.watchdog_fallback }}
+          SAUDI_AGENT_ALLOW_LATE_RUN: ${{ github.event_name == 'schedule' || inputs.watchdog_fallback || inputs.cloudflare_scheduled }}
       - name: Verify functional run and Telegram delivery
         env:
           EXPECTED_RUN_ID: ${{ github.run_id }}

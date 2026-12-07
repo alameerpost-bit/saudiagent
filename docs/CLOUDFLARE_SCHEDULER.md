@@ -2,40 +2,49 @@
 
 ## Role and safety boundary
 
-Cloudflare Worker `saudi-agent-scheduler` is an external, idempotent trigger for the existing GitHub Actions schedule watchdog. It does **not** run the Python trading engine, access Sahm, create recommendations, or place orders. GitHub Actions remains the source of code and the watchdog remains responsible for deciding whether a daily workflow needs a fallback.
+Cloudflare Worker `saudi-agent-scheduler` is the external scheduler for the two primary daily jobs. It only dispatches the matching GitHub Actions workflow; it does **not** run the Python recommendation engine, access Sahm, create recommendations, or place orders. The Python engine and all market-data and Telegram credentials remain inside GitHub Actions. Trading execution remains disabled.
+
+The primary workflows, `.github/workflows/morning-review.yml` and `.github/workflows/daily.yml`, use `workflow_dispatch` rather than GitHub's own `schedule` event, preventing duplicate scheduled starts. Their GitHub watchdogs remain scheduled at 10:45 and 16:30 Riyadh as fallbacks. The watchdog checks for the matching primary run and dispatches that workflow with `watchdog_fallback` if no run exists.
 
 ## Schedule
 
-- Cron: `35 13 * * SUN-THU` UTC (16:35 Asia/Riyadh, Sunday–Thursday).
-- The existing GitHub watchdog schedule at 16:30 Riyadh is preserved as a first attempt.
-- Cloudflare dispatches `.github/workflows/schedule-watchdog.yml` five minutes later as an independent recovery trigger.
-- The Worker checks the Riyadh weekday and local time again. It refuses to dispatch outside 16:35–16:50 Riyadh, so a delayed invocation after midnight cannot start a stale recommendation run.
+Cloudflare cron expressions are UTC; the Worker independently checks the scheduled event and its current Riyadh time before dispatching:
+
+| Riyadh time, Sunday–Thursday | UTC cron | GitHub Actions workflow | Task |
+|---|---|---|---|
+| 10:15 | `15 7 * * SUN-THU` | `morning-review.yml` | Review previous recommendations |
+| 16:15 | `15 13 * * SUN-THU` | `daily.yml` | Generate closing-session recommendations |
+
+Each workflow receives the `cloudflare_scheduled` input. For the closing workflow, this input permits the existing time guard to accept the intended scheduled run even if the Worker dispatch arrives shortly after 16:00. A manual run without this input remains subject to the existing safeguards. The Worker refuses dispatch if an invocation arrives outside the same Riyadh date or the 15-minute window beginning at its corresponding scheduled time.
 
 ## Idempotency
 
-A SQLite-backed Durable Object stores one record per Riyadh calendar date. It uses a short lease while dispatching and records the accepted GitHub dispatch. Repeated invocations for the same date are suppressed after a successful dispatch. Failed dispatches are recorded and visible through `GET /health`.
+A SQLite-backed Durable Object stores a separate dispatch record for each task and Riyadh calendar date. It leases the record while dispatching, suppresses duplicate successful dispatches, and allows a failed dispatch to be retried on a later delivery within the guard window. `GET /health` reports both task schedules, whether `GH_TOKEN` is configured, and the current day's dispatch status for each task.
+
+A successful GitHub API response means only that GitHub accepted the workflow dispatch; it does not mean a recommendation was generated or delivered. The existing GitHub watchdog workflows and schedules remain unchanged in this draft.
 
 ## Required secret
 
 Set the Cloudflare Worker secret `GH_TOKEN`. Use a GitHub fine-grained personal access token restricted to this repository with:
+
 - Actions: Read and write
 
-The token is used only to call GitHub's `workflow_dispatch` endpoint for `schedule-watchdog.yml`. Never put it in Git, Wrangler configuration, source code, or chat. Set it through the Cloudflare dashboard or `wrangler secret put GH_TOKEN`.
+The token is used only to call GitHub's `workflow_dispatch` endpoint for `morning-review.yml` and `daily.yml`; no repository contents permission is required. Never put it in Git, Wrangler configuration, source code, or chat. Set it through the Cloudflare dashboard or `wrangler secret put GH_TOKEN`.
 
-Until `GH_TOKEN` is configured, the Worker will safely refuse to dispatch and record a failure in its logs/state. The existing GitHub schedule remains active during setup.
+Until `GH_TOKEN` is configured, the Worker safely refuses to dispatch and records a failure in its logs/state.
 
-## Deployment
+## Deployment, after review
 
-From the repository root, after review:
+This branch is a draft; do not deploy the Worker as part of this change. After the draft is reviewed and merged, a separate authorized deployment should:
+
 1. Deploy `wrangler.jsonc` and `src/index.js` with the Cloudflare Workers deployment workflow or Wrangler.
 2. Set `GH_TOKEN` as a Worker secret.
-3. Confirm `GET https://saudi-agent-scheduler.<account-subdomain>.workers.dev/health` reports `githubTokenConfigured: true`.
-4. Use Cloudflare Worker logs to confirm the next scheduled invocation and GitHub's accepted dispatch.
-5. Keep the GitHub-native watchdog schedule until at least one successful Cloudflare-triggered dispatch has been verified. Only then consider removing the GitHub schedule in a separate reviewed change.
+3. Confirm `GET https://saudi-agent-scheduler.<account-subdomain>.workers.dev/health` reports `githubTokenConfigured: true` and both task schedules.
+4. Verify dispatch logs at the next scheduled times and confirm each intended workflow is accepted by GitHub.
+5. Keep the GitHub-native watchdog schedules until Cloudflare dispatches have been verified; the primary workflows themselves should remain without GitHub `schedule` triggers to avoid duplicates.
 
 ## Operational guarantees
 
-- Existing daily and morning-review workflows are unchanged.
-- No Sahm API key, Telegram token, or broker credentials are copied to Cloudflare.
-- Trading execution remains disabled.
-- A successful GitHub dispatch means only that GitHub accepted the watchdog workflow; it does not mean recommendations were generated or delivered.
+- The Worker can dispatch only the two named GitHub workflows and includes no market, broker, Sahm, or Telegram credentials.
+- No automated trade execution is enabled.
+- This draft neither runs GitHub Actions nor deploys the Worker.

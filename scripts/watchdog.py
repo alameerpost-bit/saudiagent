@@ -14,7 +14,11 @@ REPO = os.environ.get("GH_REPOSITORY")
 TOKEN = os.environ.get("GH_TOKEN")
 WORKFLOW = os.environ.get("SAUDI_AGENT_WATCHDOG_WORKFLOW", "daily.yml")
 TASK_LABEL = os.environ.get("SAUDI_AGENT_WATCHDOG_LABEL", "توصيات الإغلاق")
-WATCHDOG_NOT_BEFORE = (16, 30)
+
+
+def watchdog_not_before(workflow=None):
+    """Return the existing same-day recovery time for the selected workflow."""
+    return (10, 45) if (workflow or WORKFLOW) == "morning-review.yml" else (16, 30)
 
 
 def watchdog_window_open(now=None):
@@ -24,7 +28,7 @@ def watchdog_window_open(now=None):
         local_now = local_now.replace(tzinfo=TZ)
     else:
         local_now = local_now.astimezone(TZ)
-    return (local_now.hour, local_now.minute) >= WATCHDOG_NOT_BEFORE
+    return (local_now.hour, local_now.minute) >= watchdog_not_before()
 
 
 def request_json(url, method="GET", payload=None):

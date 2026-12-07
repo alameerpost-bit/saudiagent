@@ -1,5 +1,6 @@
 import unittest
 from datetime import date, datetime
+from unittest.mock import patch
 
 from scripts.watchdog import (
     TZ, choose_action, created_window, validated_run_list, watchdog_window_open,
@@ -28,6 +29,13 @@ class WatchdogDecisionTests(unittest.TestCase):
         due = datetime(2026, 11, 17, 16, 30, tzinfo=TZ)
         self.assertFalse(watchdog_window_open(early))
         self.assertTrue(watchdog_window_open(due))
+
+    def test_morning_watchdog_opens_at_1045(self):
+        early = datetime(2026, 11, 17, 10, 44, tzinfo=TZ)
+        due = datetime(2026, 11, 17, 10, 45, tzinfo=TZ)
+        with patch("scripts.watchdog.WORKFLOW", "morning-review.yml"):
+            self.assertFalse(watchdog_window_open(early))
+            self.assertTrue(watchdog_window_open(due))
 
     def test_watchdog_refuses_delayed_invocation_after_midnight(self):
         after_midnight = datetime(2026, 11, 18, 0, 5, tzinfo=TZ)

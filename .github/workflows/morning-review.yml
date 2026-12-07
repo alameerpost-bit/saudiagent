@@ -1,12 +1,15 @@
 name: Morning price review
 run-name: Morning price review ${{ inputs.watchdog_fallback && 'watchdog-fallback' || 'scheduled-or-manual' }}
 on:
-  schedule:
-    - cron: "15 7 * * 0-4"   # 10:15 بتوقيت الرياض، الأحد-الخميس (UTC)
   workflow_dispatch:
     inputs:
       watchdog_fallback:
         description: "Started by the morning review watchdog"
+        required: false
+        type: boolean
+        default: false
+      cloudflare_scheduled:
+        description: "Started by the Cloudflare external scheduler"
         required: false
         type: boolean
         default: false
