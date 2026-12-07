@@ -117,6 +117,7 @@ async function dispatchWorkflow(env, task, dateKey) {
     method: "POST",
     headers: {
       Accept: "application/vnd.github+json",
+      "User-Agent": "saudi-agent-scheduler",
       Authorization: `Bearer ${env.GH_TOKEN}`,
       "X-GitHub-Api-Version": "2022-11-28",
       "Content-Type": "application/json",
