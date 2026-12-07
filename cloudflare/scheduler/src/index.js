@@ -4,11 +4,18 @@ const REPOSITORY = "alameerpost-bit/saudiagent";
 const GITHUB_API = "https://api.github.com";
 const RIYADH_WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu"];
 const STATE_OBJECT_NAME = "saudi-agent-scheduler";
+const STATUS_POLL_MS = 60 * 1000;
+const QUEUED_ALERT_MS = 10 * 60 * 1000;
+const LONG_RUNNING_ALERT_MS = 60 * 60 * 1000;
+const MONITOR_ERROR_ALERT_MS = 15 * 60 * 1000;
+const MAX_MONITOR_MS = 6 * 60 * 60 * 1000;
+const ACTIVE_STATUSES = ["accepted", "waiting_for_run", "queued", "in_progress", "monitor_error"];
 
 const TASKS = {
   morning: {
     key: "morning-review",
     workflow: "morning-review.yml",
+    alertWorkflow: "schedule-review-watchdog.yml",
     label: "Morning price review",
     hour: 10,
     minute: 15,
@@ -17,6 +24,7 @@ const TASKS = {
   closing: {
     key: "closing-signals",
     workflow: "daily.yml",
+    alertWorkflow: "schedule-watchdog.yml",
     label: "Daily closing signals",
     hour: 16,
     minute: 15,
@@ -56,9 +64,126 @@ function isWithinTaskWindow(parts, task) {
   return minuteOfDay >= start && minuteOfDay <= start + (task.latestMinute - task.minute);
 }
 
+function apiHeaders(env) {
+  if (!env.GH_TOKEN) throw new Error("Missing GH_TOKEN secret; GitHub API request was not attempted.");
+  return {
+    Accept: "application/vnd.github+json",
+    "User-Agent": "saudi-agent-scheduler",
+    Authorization: `Bearer ${env.GH_TOKEN}`,
+    "X-GitHub-Api-Version": "2022-11-28",
+    "Content-Type": "application/json",
+  };
+}
+
+function runKeyFor(task, dateKey) {
+  return `${task.key}:${dateKey}`;
+}
+
+function expectedDisplayMarker(runKey) {
+  return `scheduler-${runKey}`;
+}
+
+async function dispatchWorkflow(env, task, dateKey) {
+  const runKey = runKeyFor(task, dateKey);
+  const url = `${GITHUB_API}/repos/${REPOSITORY}/actions/workflows/${task.workflow}/dispatches`;
+  const response = await fetch(url, {
+    method: "POST",
+    headers: apiHeaders(env),
+    body: JSON.stringify({
+      ref: "main",
+      inputs: {
+        cloudflare_scheduled: "true",
+        scheduler_run_key: runKey,
+      },
+    }),
+  });
+
+  if (response.status !== 204) {
+    const body = (await response.text()).slice(0, 1200);
+    throw new Error(`GitHub workflow dispatch failed: HTTP ${response.status}; ${body}`);
+  }
+
+  const acceptedAt = new Date().toISOString();
+  console.log(JSON.stringify({
+    event: "github_workflow_dispatched",
+    repository: REPOSITORY,
+    workflow: task.workflow,
+    task: task.key,
+    riyadh_date: dateKey,
+    scheduler_run_key: runKey,
+    accepted_at: acceptedAt,
+  }));
+  return { runKey, acceptedAt };
+}
+
+async function findWorkflowRun(env, task, detail) {
+  const query = new URLSearchParams({ branch: "main", event: "workflow_dispatch", per_page: "100" });
+  const url = `${GITHUB_API}/repos/${REPOSITORY}/actions/workflows/${task.workflow}/runs?${query}`;
+  const response = await fetch(url, { headers: apiHeaders(env) });
+  if (!response.ok) {
+    const body = (await response.text()).slice(0, 800);
+    throw new Error(`GitHub run lookup failed: HTTP ${response.status}; ${body}`);
+  }
+
+  const data = await response.json();
+  if (!Array.isArray(data.workflow_runs)) throw new Error("GitHub returned an invalid workflow run list.");
+  const marker = expectedDisplayMarker(detail.runKey);
+  return data.workflow_runs.find((run) =>
+    run.event === "workflow_dispatch"
+    && run.head_branch === "main"
+    && typeof run.display_title === "string"
+    && run.display_title.includes(marker)
+    && Number.isFinite(Date.parse(run.created_at ?? ""))
+    && Date.parse(run.created_at) >= Date.parse(detail.acceptedAt) - 5 * 60 * 1000
+  ) ?? null;
+}
+
+async function dispatchMonitorAlert(env, task, detail, kind) {
+  const url = `${GITHUB_API}/repos/${REPOSITORY}/actions/workflows/${task.alertWorkflow}/dispatches`;
+  const runId = detail.runId == null ? "" : String(detail.runId);
+  const runUrl = typeof detail.runUrl === "string" ? detail.runUrl : "";
+  const response = await fetch(url, {
+    method: "POST",
+    headers: apiHeaders(env),
+    body: JSON.stringify({
+      ref: "main",
+      inputs: {
+        monitor_alert: "true",
+        monitor_alert_kind: kind,
+        monitor_alert_task: task.key,
+        monitor_alert_status: kind === "run_not_found" || (kind === "monitor_timeout" && detail.stateStatus === "waiting_for_run")
+          ? "not_found"
+          : kind === "monitor_error"
+            ? "monitor_error"
+            : detail.githubStatus ?? detail.stateStatus ?? "monitor_error",
+        monitor_alert_conclusion: detail.conclusion ?? "",
+        monitor_alert_run_id: runId,
+        monitor_alert_run_url: runUrl,
+        monitor_alert_key: `${detail.runKey}:${kind}`,
+      },
+    }),
+  });
+
+  if (response.status === 204) return { state: "accepted", httpStatus: 204 };
+  const body = (await response.text()).slice(0, 800);
+  if (response.status === 429) return { state: "retry", httpStatus: 429, error: body };
+  if (response.status >= 500) return { state: "unknown", httpStatus: response.status, error: body };
+  return { state: "failed", httpStatus: response.status, error: body };
+}
+
+function parseDetail(value) {
+  try {
+    const parsed = JSON.parse(value ?? "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
 export class SchedulerState extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
+    this.env = env;
     ctx.blockConcurrencyWhile(async () => {
       ctx.storage.sql.exec(`
         CREATE TABLE IF NOT EXISTS dispatches (
@@ -77,8 +202,11 @@ export class SchedulerState extends DurableObject {
       .exec("SELECT status, lease_until FROM dispatches WHERE run_key = ?", runKey)
       .toArray();
     const current = rows[0];
-    if (current?.status === "dispatched") return false;
-    if (current?.status === "in_flight" && current.lease_until > now) return false;
+    if (current?.status === "in_flight") {
+      if (current.lease_until > now) return false;
+    } else if (current && !["failed", "dispatch_failed"].includes(current.status)) {
+      return false;
+    }
 
     this.ctx.storage.sql.exec(
       `INSERT INTO dispatches (run_key, status, updated_at, lease_until, detail)
@@ -99,47 +227,182 @@ export class SchedulerState extends DurableObject {
     return { ok: true, status };
   }
 
+  async acceptDispatch(runKey, detail, now) {
+    this.complete(runKey, "accepted", now, JSON.stringify(detail));
+    await this.ctx.storage.setAlarm(now + STATUS_POLL_MS);
+    return { ok: true, status: "accepted" };
+  }
+
   getState(runKey) {
     const rows = this.ctx.storage.sql
       .exec("SELECT run_key, status, updated_at, lease_until, detail FROM dispatches WHERE run_key = ?", runKey)
       .toArray();
     return rows[0] ?? null;
   }
+
+  activeRows() {
+    const placeholders = ACTIVE_STATUSES.map(() => "?").join(", ");
+    return this.ctx.storage.sql
+      .exec(`SELECT run_key, status, updated_at, lease_until, detail FROM dispatches WHERE status IN (${placeholders})`, ...ACTIVE_STATUSES)
+      .toArray();
+  }
+
+  async persistMonitor(runKey, status, detail, now = Date.now()) {
+    detail.stateStatus = status;
+    this.complete(runKey, status, now, JSON.stringify(detail));
+  }
+
+  async recordAlert(env, task, runKey, detail, kind, now) {
+    detail.alerts ??= {};
+    const current = detail.alerts[kind];
+    if (current && ["accepted", "unknown", "failed", "dispatching"].includes(current.state)) return;
+    if (current?.state === "retry" && current.attempt >= 5) {
+      detail.alerts[kind] = { ...current, state: "failed", error: "Retry limit reached after HTTP 429." };
+      await this.persistMonitor(runKey, detail.stateStatus ?? "monitor_error", detail, now);
+      return;
+    }
+
+    const attempt = (current?.attempt ?? 0) + 1;
+    detail.alerts[kind] = { state: "dispatching", attempt, updatedAt: new Date(now).toISOString() };
+    await this.persistMonitor(runKey, detail.stateStatus ?? "monitor_error", detail, now);
+
+    let result;
+    try {
+      result = await dispatchMonitorAlert(env, task, detail, kind);
+    } catch (error) {
+      result = { state: "unknown", error: String(error?.message ?? error).slice(0, 500) };
+    }
+
+    detail.alerts[kind] = {
+      ...detail.alerts[kind],
+      ...result,
+      updatedAt: new Date(Date.now()).toISOString(),
+    };
+    if (result.state === "accepted") {
+      console.log(JSON.stringify({ event: "github_monitor_alert_accepted", task: task.key, kind, run_id: detail.runId ?? null }));
+    } else {
+      console.error(JSON.stringify({ event: "github_monitor_alert_not_confirmed", task: task.key, kind, ...result }));
+    }
+    await this.persistMonitor(runKey, detail.stateStatus ?? "monitor_error", detail, Date.now());
+  }
+
+  async alarm() {
+    const rows = this.activeRows();
+    const now = Date.now();
+
+    for (const row of rows) {
+      const detail = parseDetail(row.detail);
+      const task = Object.values(TASKS).find((item) => item.key === detail.taskKey);
+      if (!task || !detail.runKey || !Number.isFinite(Date.parse(detail.acceptedAt))) {
+        detail.lastError = "Missing or invalid persisted monitoring metadata.";
+        await this.persistMonitor(row.run_key, "monitor_error", detail, now);
+        continue;
+      }
+
+      let run;
+      try {
+        run = await findWorkflowRun(this.env, task, detail);
+        detail.lastError = null;
+        detail.lastErrorAt = null;
+      } catch (error) {
+        const message = String(error?.message ?? error).slice(0, 800);
+        detail.lastError ??= message;
+        detail.lastErrorAt ??= new Date(now).toISOString();
+        await this.persistMonitor(row.run_key, "monitor_error", detail, now);
+        if (now - Date.parse(detail.acceptedAt) >= MONITOR_ERROR_ALERT_MS) {
+          await this.recordAlert(this.env, task, row.run_key, detail, "monitor_error", now);
+        }
+        if (now - Date.parse(detail.acceptedAt) >= MAX_MONITOR_MS) {
+          await this.recordAlert(this.env, task, row.run_key, detail, "monitor_timeout", now);
+          await this.persistMonitor(row.run_key, "monitor_timeout", detail, now);
+        }
+        continue;
+      }
+
+      if (!run) {
+        await this.persistMonitor(row.run_key, "waiting_for_run", detail, now);
+        if (now - Date.parse(detail.acceptedAt) >= QUEUED_ALERT_MS) {
+          await this.recordAlert(this.env, task, row.run_key, detail, "run_not_found", now);
+        }
+        if (now - Date.parse(detail.acceptedAt) >= MAX_MONITOR_MS) {
+          await this.recordAlert(this.env, task, row.run_key, detail, "monitor_timeout", now);
+          await this.persistMonitor(row.run_key, "monitor_timeout", detail, now);
+        }
+        continue;
+      }
+
+      detail.runId = run.id;
+      detail.runUrl = run.html_url ?? "";
+      detail.githubRawStatus = run.status ?? "unknown";
+      detail.githubStatus = run.status === "queued"
+        ? "queued"
+        : run.status === "completed"
+          ? "completed"
+          : ["in_progress", "waiting", "requested", "pending"].includes(run.status)
+            ? "in_progress"
+            : "monitor_error";
+      detail.conclusion = run.conclusion ?? (run.status === "completed" ? "unknown" : null);
+      detail.runCreatedAt = run.created_at ?? null;
+      detail.runStartedAt = run.run_started_at ?? run.started_at ?? null;
+      detail.runAttempt = run.run_attempt ?? null;
+      detail.lastObservedAt = new Date(now).toISOString();
+      detail.lastError = null;
+      detail.lastErrorAt = null;
+
+      if (run.status === "completed") {
+        if (run.conclusion === "success") {
+          await this.persistMonitor(row.run_key, "completed_success", detail, now);
+        } else {
+          await this.persistMonitor(row.run_key, "completed_failure", detail, now);
+          await this.recordAlert(this.env, task, row.run_key, detail, "completed_failure", now);
+        }
+        continue;
+      }
+
+      if (run.status === "queued") {
+        await this.persistMonitor(row.run_key, "queued", detail, now);
+        const queuedAt = Date.parse(run.created_at ?? detail.acceptedAt);
+        if (Number.isFinite(queuedAt) && now - queuedAt >= QUEUED_ALERT_MS) {
+          await this.recordAlert(this.env, task, row.run_key, detail, "queued_timeout", now);
+        }
+      } else if (run.status === "in_progress" || run.status === "waiting" || run.status === "requested" || run.status === "pending") {
+        await this.persistMonitor(row.run_key, "in_progress", detail, now);
+        const startedAt = Date.parse(run.run_started_at ?? run.started_at ?? run.created_at ?? detail.acceptedAt);
+        if (Number.isFinite(startedAt) && now - startedAt >= LONG_RUNNING_ALERT_MS) {
+          await this.recordAlert(this.env, task, row.run_key, detail, "long_running", now);
+        }
+      } else {
+        detail.lastError = `Unrecognized GitHub run status: ${String(run.status).slice(0, 80)}`;
+        await this.persistMonitor(row.run_key, "monitor_error", detail, now);
+      }
+
+      if (now - Date.parse(detail.acceptedAt) >= MAX_MONITOR_MS) {
+        await this.recordAlert(this.env, task, row.run_key, detail, "monitor_timeout", now);
+        await this.persistMonitor(row.run_key, "monitor_timeout", detail, now);
+      }
+    }
+
+    if (this.activeRows().length > 0) {
+      await this.ctx.storage.setAlarm(Date.now() + STATUS_POLL_MS);
+    } else {
+      await this.ctx.storage.deleteAlarm();
+    }
+  }
 }
 
-async function dispatchWorkflow(env, task, dateKey) {
-  if (!env.GH_TOKEN) {
-    throw new Error("Missing GH_TOKEN secret; GitHub dispatch was not attempted.");
-  }
-
-  const url = `${GITHUB_API}/repos/${REPOSITORY}/actions/workflows/${task.workflow}/dispatches`;
-  const response = await fetch(url, {
-    method: "POST",
-    headers: {
-      Accept: "application/vnd.github+json",
-      "User-Agent": "saudi-agent-scheduler",
-      Authorization: `Bearer ${env.GH_TOKEN}`,
-      "X-GitHub-Api-Version": "2022-11-28",
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      ref: "main",
-      inputs: { cloudflare_scheduled: "true" },
-    }),
-  });
-
-  if (response.status !== 204) {
-    const body = (await response.text()).slice(0, 1200);
-    throw new Error(`GitHub workflow dispatch failed: HTTP ${response.status}; ${body}`);
-  }
-  console.log(JSON.stringify({
-    event: "github_workflow_dispatched",
-    repository: REPOSITORY,
-    workflow: task.workflow,
-    task: task.key,
-    riyadh_date: dateKey,
-    accepted_at: new Date().toISOString(),
-  }));
+function publicDispatchState(latest) {
+  if (!latest) return null;
+  const detail = parseDetail(latest.detail);
+  return {
+    status: latest.status,
+    updatedAt: new Date(latest.updated_at).toISOString(),
+    workflowRunId: detail.runId == null ? null : String(detail.runId),
+    workflowStatus: detail.githubStatus ?? null,
+    conclusion: detail.conclusion ?? null,
+    runUrl: detail.runUrl || null,
+    alerts: detail.alerts ?? {},
+    detail: detail.lastError ?? null,
+  };
 }
 
 async function runScheduled(env, scheduledTime) {
@@ -171,22 +434,46 @@ async function runScheduled(env, scheduledTime) {
     return;
   }
 
-  const runKey = `${task.key}:${dateKey}`;
+  const runKey = runKeyFor(task, dateKey);
   const state = env.SCHEDULER_STATE.getByName(STATE_OBJECT_NAME);
   const now = Date.now();
-  const claimed = await state.claim(runKey, now, 10 * 60 * 1000);
+  const claimed = await state.claim(runKey, now, 30 * 60 * 1000);
 
   if (!claimed) {
     console.log(JSON.stringify({ event: "duplicate_dispatch_suppressed", task: task.key, riyadh_date: dateKey }));
     return;
   }
 
+  let dispatchAccepted = false;
   try {
-    await dispatchWorkflow(env, task, dateKey);
-    await state.complete(runKey, "dispatched", Date.now());
+    const { acceptedAt } = await dispatchWorkflow(env, task, dateKey);
+    dispatchAccepted = true;
+    const monitoringDetail = {
+      runKey,
+      taskKey: task.key,
+      workflow: task.workflow,
+      alertWorkflow: task.alertWorkflow,
+      acceptedAt,
+      alerts: {},
+    };
+    try {
+      await state.acceptDispatch(runKey, monitoringDetail, Date.now());
+    } catch (error) {
+      monitoringDetail.lastError = `Initial monitor persistence failed: ${String(error?.message ?? error).slice(0, 500)}`;
+      try {
+        await state.acceptDispatch(runKey, monitoringDetail, Date.now());
+      } catch (retryError) {
+        console.error(JSON.stringify({ event: "github_monitor_state_persist_failed", task: task.key, detail: String(retryError?.message ?? retryError).slice(0, 500) }));
+      }
+      throw new Error("GitHub accepted the dispatch, but monitor persistence failed; dispatch will not be retried automatically.");
+    }
   } catch (error) {
     const detail = String(error?.message ?? error).slice(0, 1500);
-    await state.complete(runKey, "failed", Date.now(), detail);
+    if (!dispatchAccepted) {
+      const httpStatus = Number(/HTTP (\d{3})/.exec(detail)?.[1] ?? 0);
+      const definitelyRejected = (httpStatus >= 400 && httpStatus < 500) || detail.includes("Missing GH_TOKEN");
+      await state.complete(runKey, definitelyRejected ? "dispatch_failed" : "dispatch_uncertain", Date.now(), JSON.stringify({ lastError: detail }));
+    }
     console.error(JSON.stringify({
       event: "github_workflow_dispatch_failed",
       task: task.key,
@@ -210,12 +497,8 @@ export default {
     const state = env.SCHEDULER_STATE.getByName(STATE_OBJECT_NAME);
     const dispatches = {};
     for (const task of Object.values(TASKS)) {
-      const latest = await state.getState(`${task.key}:${dateKey}`);
-      dispatches[task.key] = latest ? {
-        status: latest.status,
-        updatedAt: new Date(latest.updated_at).toISOString(),
-        detail: latest.detail,
-      } : null;
+      const latest = await state.getState(runKeyFor(task, dateKey));
+      dispatches[task.key] = publicDispatchState(latest);
     }
 
     return Response.json({
@@ -227,6 +510,7 @@ export default {
         { task: TASKS.closing.key, workflow: TASKS.closing.workflow, time: "16:15 Sunday-Thursday" },
       ],
       githubTokenConfigured: Boolean(env.GH_TOKEN),
+      monitoring: { pollIntervalSeconds: STATUS_POLL_MS / 1000, queuedAlertMinutes: QUEUED_ALERT_MS / 60000, longRunningAlertMinutes: LONG_RUNNING_ALERT_MS / 60000, maxHours: MAX_MONITOR_MS / 3600000 },
       today: dateKey,
       dispatches,
       tradingExecutionEnabled: false,

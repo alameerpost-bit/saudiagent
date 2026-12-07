@@ -1,5 +1,5 @@
 name: Daily signals
-run-name: Daily signals ${{ inputs.watchdog_fallback && 'watchdog-fallback' || 'scheduled-or-manual' }}
+run-name: Daily signals ${{ inputs.scheduler_run_key && format('scheduler-{0}', inputs.scheduler_run_key) || (inputs.watchdog_fallback && 'watchdog-fallback' || 'scheduled-or-manual') }}
 on:
   workflow_dispatch:
     inputs:
@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: false
+      scheduler_run_key:
+        description: "Unique dispatch key used by the Cloudflare status monitor"
+        required: false
+        type: string
+        default: ""
 permissions:
   contents: write
 concurrency:

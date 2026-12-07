@@ -3,7 +3,8 @@ from datetime import date, datetime
 from unittest.mock import patch
 
 from scripts.watchdog import (
-    TZ, choose_action, created_window, validated_run_list, watchdog_window_open,
+    TZ, build_monitor_alert, choose_action, created_window, validated_run_list,
+    watchdog_window_open,
 )
 
 
@@ -24,6 +25,33 @@ def run(run_id, *, status="completed", conclusion="success", name="Daily signals
 
 
 class WatchdogDecisionTests(unittest.TestCase):
+    def test_build_queued_monitor_alert_without_run_link(self):
+        message = build_monitor_alert(
+            "queued_timeout", "closing-signals", "queued",
+            alert_key="closing-signals:2026-11-17:queued_timeout",
+        )
+        self.assertIn("قائمة الانتظار", message)
+        self.assertIn("لا يتضمن توصيات أو أوامر تداول", message)
+
+    def test_build_completed_failure_monitor_alert_with_valid_run_link(self):
+        message = build_monitor_alert(
+            "completed_failure", "morning-review", "completed", "failure", "12345",
+            "https://github.com/alameerpost-bit/saudiagent/actions/runs/12345",
+        )
+        self.assertIn("اكتمل التشغيل دون نجاح", message)
+        self.assertIn("https://github.com/alameerpost-bit/saudiagent/actions/runs/12345", message)
+
+    def test_reject_untrusted_monitor_run_url(self):
+        with self.assertRaises(RuntimeError):
+            build_monitor_alert(
+                "completed_failure", "morning-review", "completed", "failure", "12345",
+                "https://example.invalid/alameerpost-bit/saudiagent/actions/runs/12345",
+            )
+
+    def test_reject_success_conclusion_for_failure_alert(self):
+        with self.assertRaises(RuntimeError):
+            build_monitor_alert("completed_failure", "closing-signals", "completed", "success")
+
     def test_watchdog_waits_until_same_day_recovery_time(self):
         early = datetime(2026, 11, 17, 16, 29, tzinfo=TZ)
         due = datetime(2026, 11, 17, 16, 30, tzinfo=TZ)

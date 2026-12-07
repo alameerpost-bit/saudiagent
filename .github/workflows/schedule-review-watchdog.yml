@@ -3,6 +3,40 @@ on:
   schedule:
     - cron: "45 7 * * 0-4" # 10:45 بتوقيت الرياض، بعد موعد المراجعة
   workflow_dispatch:
+    inputs:
+      monitor_alert:
+        description: "Deliver a run-status alert from the Cloudflare monitor"
+        required: false
+        type: boolean
+        default: false
+      monitor_alert_kind:
+        description: "Alert category"
+        required: false
+        type: string
+      monitor_alert_task:
+        description: "Monitored task key"
+        required: false
+        type: string
+      monitor_alert_status:
+        description: "Observed workflow status"
+        required: false
+        type: string
+      monitor_alert_conclusion:
+        description: "Observed workflow conclusion"
+        required: false
+        type: string
+      monitor_alert_run_id:
+        description: "Observed GitHub Actions run ID"
+        required: false
+        type: string
+      monitor_alert_run_url:
+        description: "Observed GitHub Actions run URL"
+        required: false
+        type: string
+      monitor_alert_key:
+        description: "Idempotency key for the notification"
+        required: false
+        type: string
 
 permissions:
   actions: write
@@ -29,4 +63,12 @@ jobs:
           GH_API_URL: ${{ github.api_url }}
           SAUDI_AGENT_WATCHDOG_WORKFLOW: morning-review.yml
           SAUDI_AGENT_WATCHDOG_LABEL: "المراجعة الصباحية"
+          SAUDI_AGENT_MONITOR_ALERT: ${{ inputs.monitor_alert }}
+          SAUDI_AGENT_MONITOR_ALERT_KIND: ${{ inputs.monitor_alert_kind }}
+          SAUDI_AGENT_MONITOR_ALERT_TASK: ${{ inputs.monitor_alert_task }}
+          SAUDI_AGENT_MONITOR_ALERT_STATUS: ${{ inputs.monitor_alert_status }}
+          SAUDI_AGENT_MONITOR_ALERT_CONCLUSION: ${{ inputs.monitor_alert_conclusion }}
+          SAUDI_AGENT_MONITOR_ALERT_RUN_ID: ${{ inputs.monitor_alert_run_id }}
+          SAUDI_AGENT_MONITOR_ALERT_RUN_URL: ${{ inputs.monitor_alert_run_url }}
+          SAUDI_AGENT_MONITOR_ALERT_KEY: ${{ inputs.monitor_alert_key }}
         run: python scripts/watchdog.py

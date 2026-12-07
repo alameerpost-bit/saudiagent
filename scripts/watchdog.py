@@ -2,6 +2,7 @@
 """Idempotent watchdog for the Saudi Agent daily recommendation workflow."""
 import json
 import os
+import re
 import sys
 import urllib.parse
 import urllib.request
@@ -14,6 +15,18 @@ REPO = os.environ.get("GH_REPOSITORY")
 TOKEN = os.environ.get("GH_TOKEN")
 WORKFLOW = os.environ.get("SAUDI_AGENT_WATCHDOG_WORKFLOW", "daily.yml")
 TASK_LABEL = os.environ.get("SAUDI_AGENT_WATCHDOG_LABEL", "توصيات الإغلاق")
+MONITORED_TASKS = {
+    "morning-review": "المراجعة الصباحية",
+    "closing-signals": "توصيات الإغلاق",
+}
+MONITOR_ALERTS = {
+    "queued_timeout": "ما زال التشغيل في قائمة الانتظار لأكثر من 10 دقائق.",
+    "run_not_found": "قُبل طلب التشغيل، لكن لم يظهر تشغيل مطابق خلال 10 دقائق.",
+    "completed_failure": "اكتمل التشغيل دون نجاح.",
+    "long_running": "ما زال التشغيل قيد التنفيذ لأكثر من 60 دقيقة.",
+    "monitor_error": "تعذّر التحقق من حالة التشغيل لمدة 15 دقيقة.",
+    "monitor_timeout": "انتهت مهلة مراقبة التشغيل بعد 6 ساعات.",
+}
 
 
 def watchdog_not_before(workflow=None):
@@ -64,6 +77,47 @@ def telegram(message):
         result = json.loads(response.read().decode())
     if result.get("ok") is not True:
         raise RuntimeError("Telegram لم يؤكد إرسال التنبيه.")
+
+
+def build_monitor_alert(kind, task, status, conclusion="", run_id="", run_url="", alert_key=""):
+    """Validate a Worker-supplied status alert and compose fixed, non-recommendation text."""
+    if task not in MONITORED_TASKS:
+        raise RuntimeError("مفتاح المهمة في تنبيه الحالة غير صالح.")
+    if kind not in MONITOR_ALERTS:
+        raise RuntimeError("نوع تنبيه الحالة غير صالح.")
+    allowed_statuses = {"queued", "in_progress", "completed", "not_found", "monitor_error", "monitor_timeout"}
+    if status not in allowed_statuses:
+        raise RuntimeError("حالة التشغيل في تنبيه الحالة غير صالحة.")
+    if conclusion and not re.fullmatch(r"[a-z_]{1,40}", conclusion):
+        raise RuntimeError("خلاصة التشغيل في تنبيه الحالة غير صالحة.")
+    if kind == "completed_failure" and (status != "completed" or conclusion in ("", "success")):
+        raise RuntimeError("تفاصيل تنبيه الفشل المكتمل غير متسقة.")
+    if run_id and not re.fullmatch(r"[0-9]{1,24}", run_id):
+        raise RuntimeError("معرّف تشغيل GitHub في التنبيه غير صالح.")
+    if alert_key and not re.fullmatch(r"[A-Za-z0-9_.:-]{1,120}", alert_key):
+        raise RuntimeError("مفتاح منع التكرار في التنبيه غير صالح.")
+
+    safe_url = ""
+    if run_url:
+        parsed = urllib.parse.urlparse(run_url)
+        expected_repo = REPO or "alameerpost-bit/saudiagent"
+        if (parsed.scheme != "https" or parsed.netloc != "github.com"
+                or parsed.path != f"/{expected_repo}/actions/runs/{run_id}"
+                or not run_id):
+            raise RuntimeError("رابط التشغيل في التنبيه غير موثوق.")
+        safe_url = run_url
+
+    lines = [
+        f"تنبيه حالة Saudi Agent: {MONITORED_TASKS[task]}.",
+        MONITOR_ALERTS[kind],
+        f"الحالة: {status}" + (f" | الخلاصة: {conclusion}" if conclusion else ""),
+    ]
+    if safe_url:
+        lines.append(f"التشغيل: {safe_url}")
+    if alert_key:
+        lines.append(f"مرجع التنبيه: {alert_key}")
+    lines.append("هذا تنبيه تشغيلي فقط؛ لا يتضمن توصيات أو أوامر تداول.")
+    return "\n".join(lines)
 
 
 def created_window(day):
@@ -127,6 +181,20 @@ def validated_run_list(data):
 
 
 def main():
+    if os.environ.get("SAUDI_AGENT_MONITOR_ALERT", "").lower() in ("true", "1"):
+        message = build_monitor_alert(
+            kind=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_KIND", ""),
+            task=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_TASK", ""),
+            status=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_STATUS", ""),
+            conclusion=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_CONCLUSION", ""),
+            run_id=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_RUN_ID", ""),
+            run_url=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_RUN_URL", ""),
+            alert_key=os.environ.get("SAUDI_AGENT_MONITOR_ALERT_KEY", ""),
+        )
+        telegram(message)
+        print("Delivered one validated workflow-status alert.")
+        return
+
     now = datetime.now(TZ)
     if not watchdog_window_open(now):
         print(
