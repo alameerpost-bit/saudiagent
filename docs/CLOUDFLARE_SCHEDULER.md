@@ -12,10 +12,10 @@ Cloudflare cron expressions are UTC; the Worker independently checks the schedul
 
 | Riyadh time, Sunday–Thursday | UTC cron | GitHub Actions workflow | Task |
 |---|---|---|---|
-| 10:15 | `15 7 * * SUN-THU` | `morning-review.yml` | Review previous recommendations |
+| 10:30 | `30 7 * * SUN-THU` | `morning-review.yml` | Review previous recommendations |
 | 16:15 | `15 13 * * SUN-THU` | `daily.yml` | Generate closing-session recommendations |
 
-Each workflow receives the `cloudflare_scheduled` input. For the closing workflow, this input permits the existing time guard to accept the intended scheduled run even if the Worker dispatch arrives shortly after 16:00. A manual run without this input remains subject to the existing safeguards. The Worker refuses dispatch if an invocation arrives outside the same Riyadh date or the 15-minute window beginning at its corresponding scheduled time.
+Each workflow receives the `cloudflare_scheduled` input. For the closing workflow, this input permits the existing time guard to accept the intended scheduled run even if the Worker dispatch arrives shortly after 16:00. A manual run without this input remains subject to the existing safeguards. The Worker refuses dispatch outside the same Riyadh date or its task's guard window; the morning window is 10:30–10:44, leaving the unchanged 10:45 GitHub watchdog as fallback.
 
 ## Idempotency
 

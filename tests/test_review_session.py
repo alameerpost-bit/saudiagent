@@ -7,7 +7,7 @@ import bot
 
 class ReviewSessionDateTests(unittest.TestCase):
     def test_review_uses_previous_session_even_when_workflow_starts_after_close(self):
-        # GitHub may start the scheduled 10:15 review hours late.
+        # GitHub may start the scheduled 10:30 review hours late.
         now = datetime.fromisoformat("2026-11-17T19:52:00+03:00")
         with patch.object(bot, "load_previous_signals", return_value=[]) as load:
             message = bot.review_next_session(now)
