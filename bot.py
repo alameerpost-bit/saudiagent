@@ -5,7 +5,7 @@
 الأوامر:
     python bot.py backtest   # اختبار تاريخي للاستراتيجية ومقارنة تاسي
     python bot.py run        # توليد توصيات الجلسة التالية بعد الإغلاق
-    python bot.py review     # مراجعة التوصيات عند 10:15 ببيانات متأخرة 15 دقيقة
+    python bot.py review     # مراجعة التوصيات عند 10:30 ببيانات متأخرة 15 دقيقة
     python bot.py daemon     # انتظار وقت الإرسال اليومي (16:00 بتوقيت الرياض)
 """
 import json
@@ -58,7 +58,7 @@ FEE = 0.0012                   # عمولة + رسوم تقريبية لكل ج�
 SLIPPAGE_RATE = 0.001          # انزلاق افتراضي 0.10% لكل جهة في الاختبار وتقدير الخطر
 SEND_TIME = (16, 0)            # 16:00 بتوقيت الرياض، بعد نهاية التداول والتحديث
 CLOSE_DATA_READY_TIME = (15, 15)  # بعد انتهاء مزاد الإغلاق؛ نقبل التأخير إذا اكتملت جلسة اليوم
-REVIEW_TIME = (10, 15)  # مراجعة اليوم التالي؛ بيانات متأخرة 15 دقيقة تعكس السوق حتى 10:00
+REVIEW_TIME = (10, 30)  # مراجعة اليوم التالي؛ بيانات متأخرة 15 دقيقة تعكس السوق حتى 10:15
 REVIEW_DELAY_MINUTES = 15
 TRADING_DAYS = {6, 0, 1, 2, 3}  # الأحد-الخميس (Python: الإثنين=0 ... الأحد=6)
 TZ = ZoneInfo("Asia/Riyadh")
@@ -257,19 +257,19 @@ def fetch_sahmk_quote(code: str, expected_date) -> dict:
 
 def validate_review_quote_timestamp(timestamp: pd.Timestamp, now: datetime,
                                     label: str = "السعر") -> None:
-    """At 10:15 Riyadh, accept delayed quotes representing roughly 10:00 market time."""
+    """At 10:30 Riyadh, accept delayed quotes representing roughly 10:15 market time."""
     local_now = _local_now(now)
     age_minutes = (local_now - timestamp.to_pydatetime()).total_seconds() / 60
     if timestamp.date() != local_now.date():
         raise DataValidationError(f"{label}: توقيت السعر لا يخص جلسة اليوم.")
     if age_minutes < 10 or age_minutes > 20:
         raise DataValidationError(
-            f"{label}: عمر السعر {age_minutes:.1f} دقيقة؛ المتوقع قرابة 15 دقيقة عند مراجعة 10:15."
+            f"{label}: عمر السعر {age_minutes:.1f} دقيقة؛ المتوقع قرابة 15 دقيقة عند مراجعة 10:30."
         )
 
 
 def fetch_sahmk_review_quote(code: str, now: datetime) -> dict:
-    """Fetch current delayed quote for the 10:15 next-session review."""
+    """Fetch current delayed quote for the 10:30 next-session review."""
     global SAHMK_LAST_QUOTE_TIMESTAMP, SAHMK_LAST_QUOTE_DELAYED
     payload = sahmk_get(f"quote/{code}/")
     data, envelope = _sahmk_response_data(payload)
@@ -818,7 +818,7 @@ def review_next_session(now: datetime | None = None) -> str:
     """Review exactly the prior-close recommendations; never rescan or replace symbols."""
     local = _local_now(now)
     if not is_saudi_trading_day(local.date()) or (local.hour, local.minute) < REVIEW_TIME:
-        raise DataValidationError("مراجعة التوصيات متاحة في أيام التداول ابتداءً من 10:15 بتوقيت الرياض.")
+        raise DataValidationError("مراجعة التوصيات متاحة في أيام التداول ابتداءً من 10:30 بتوقيت الرياض.")
     # A delayed GitHub schedule must never reinterpret today's session close as
     # the prior close. The quote freshness validator separately rejects late prices.
     expected = previous_trading_session(local.date())
@@ -827,7 +827,7 @@ def review_next_session(now: datetime | None = None) -> str:
         f"🕙 مراجعة توصيات الإغلاق - {local.strftime('%Y-%m-%d %H:%M')} بتوقيت الرياض",
         f"مرجع التوصيات: إغلاق جلسة {expected}",
         "المراجعة تتابع رموز رسالة الإغلاق السابقة نفسها؛ لا يتم إنشاء قائمة أسهم جديدة.",
-        "تنبيه: تأخر الأسعار 15 دقيقة؛ قراءة 10:15 تعكس تقريباً السوق حتى 10:00.",
+        "تنبيه: تأخر الأسعار 15 دقيقة؛ قراءة 10:30 تعكس تقريباً السوق حتى 10:15.",
         "هذه مراجعة سعرية فقط؛ القرار والتنفيذ يدويان، ولا توجد أوامر آلية.",
         "",
     ]

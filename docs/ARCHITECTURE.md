@@ -17,7 +17,7 @@ GitHub Actions discovers workflows under `.github/workflows/`. The active workfl
 | Workflow | Trigger | Riyadh time | Purpose |
 |---|---:|---:|---|
 | `daily.yml` | Cloudflare dispatch at 13:15 UTC, Sun–Thu | 16:15 | Generate closing-session recommendations |
-| `morning-review.yml` | Cloudflare dispatch at 07:15 UTC, Sun–Thu | 10:15 | Review previous recommendations |
+| `morning-review.yml` | Cloudflare dispatch at 07:30 UTC, Sun–Thu | 10:30 | Review previous recommendations |
 | `schedule-watchdog.yml` | 13:30, Sun–Thu | 16:30 | Detect missing/failed daily execution and alert/dispatch fallback |
 | `schedule-review-watchdog.yml` | 07:45, Sun–Thu | 10:45 | Scheduled morning-review watchdog invocation |
 | `tests.yml` | push / pull request | — | Run unit tests |
@@ -97,4 +97,4 @@ adapter and an explicit integration into the production path.
 ## Current known configuration requiring later review
 - `bot.py` currently defines `CAPITAL = 1000` SAR and derived exposure limits in code. This foundation does not change those values. A later configuration change must preserve current behavior unless the user explicitly supplies a different budget.
 - The current scan requests the top 50 TASI shares by traded value from Sahm and limits outgoing signals to three.
-- Current schedule is 16:15 Riyadh for closing recommendations and 10:15 Riyadh for morning review.
+- Current schedule is 16:15 Riyadh for closing recommendations and 10:30 Riyadh for morning review.

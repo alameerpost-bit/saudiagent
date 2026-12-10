@@ -6,7 +6,7 @@
 - محرك التوصيات الحالي: `bot.py`
 - مصدر بيانات السوق الأساسي: Sahm Capital، وفق التحقق من صحة الاستجابة وتوقيت السوق.
 - توصيات الإغلاق: `.github/workflows/daily.yml` عند 16:15 بتوقيت الرياض، الأحد–الخميس.
-- مراجعة التوصيات: `.github/workflows/morning-review.yml` عند 10:15 بتوقيت الرياض، الأحد–الخميس.
+- مراجعة التوصيات: يطلقها Cloudflare Worker عند 10:30 بتوقيت الرياض، الأحد–الخميس؛ احتياطية GitHub عند 10:45.
 - مراقب الجدولة: `.github/workflows/schedule-watchdog.yml`.
 - الاختبارات: `python -m unittest discover -s tests -v`.
 

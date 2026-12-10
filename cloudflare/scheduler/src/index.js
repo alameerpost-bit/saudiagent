@@ -11,8 +11,8 @@ const TASKS = {
     workflow: "morning-review.yml",
     label: "Morning price review",
     hour: 10,
-    minute: 15,
-    latestMinute: 30,
+    minute: 30,
+    latestMinute: 44,
   },
   closing: {
     key: "closing-signals",
@@ -223,7 +223,7 @@ export default {
       status: "ok",
       timezone: "Asia/Riyadh",
       schedule: [
-        { task: TASKS.morning.key, workflow: TASKS.morning.workflow, time: "10:15 Sunday-Thursday" },
+        { task: TASKS.morning.key, workflow: TASKS.morning.workflow, time: "10:30 Sunday-Thursday" },
         { task: TASKS.closing.key, workflow: TASKS.closing.workflow, time: "16:15 Sunday-Thursday" },
       ],
       githubTokenConfigured: Boolean(env.GH_TOKEN),

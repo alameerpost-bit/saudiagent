@@ -91,10 +91,10 @@ class SahmkResponseTests(unittest.TestCase):
                 bot.fetch_sahmk_top_value_symbols(expected_date=date(2026, 8, 12))
 
     def test_top_value_endpoint_validates_delayed_review_timestamp(self):
-        now = datetime.fromisoformat("2026-08-12T10:15:00+03:00")
+        now = datetime.fromisoformat("2026-08-12T10:30:00+03:00")
         rows = [
             {"symbol": str(1000 + i), "name": f"شركة {i}", "value": 5000 - i,
-             "updated_at": "2026-08-12T07:00:00+00:00"}
+             "updated_at": "2026-08-12T07:15:00+00:00"}
             for i in range(50)
         ]
         with patch.object(bot, "sahmk_get", return_value={"index": "TASI", "stocks": rows}):
@@ -102,19 +102,19 @@ class SahmkResponseTests(unittest.TestCase):
         self.assertEqual(len(symbols), 50)
 
     def test_review_accepts_quote_approximately_15_minutes_delayed(self):
-        now = datetime.fromisoformat("2026-08-12T10:15:00+03:00")
-        timestamp = bot._saudi_timestamp("2026-08-12T10:00:00+03:00")
+        now = datetime.fromisoformat("2026-08-12T10:30:00+03:00")
+        timestamp = bot._saudi_timestamp("2026-08-12T10:15:00+03:00")
         bot.validate_review_quote_timestamp(timestamp, now)
 
     def test_review_rejects_stale_quote_outside_expected_delay_window(self):
-        now = datetime.fromisoformat("2026-08-12T10:15:00+03:00")
-        timestamp = bot._saudi_timestamp("2026-08-12T09:50:00+03:00")
+        now = datetime.fromisoformat("2026-08-12T10:30:00+03:00")
+        timestamp = bot._saudi_timestamp("2026-08-12T10:05:00+03:00")
         with self.assertRaisesRegex(bot.DataValidationError, "عمر السعر"):
             bot.validate_review_quote_timestamp(timestamp, now)
 
-    def test_review_command_rejects_time_before_1015(self):
-        now = datetime.fromisoformat("2026-08-12T10:14:00+03:00")
-        with self.assertRaisesRegex(bot.DataValidationError, "10:15"):
+    def test_review_command_rejects_time_before_1030(self):
+        now = datetime.fromisoformat("2026-08-12T10:29:00+03:00")
+        with self.assertRaisesRegex(bot.DataValidationError, "10:30"):
             bot.review_next_session(now)
 
     def test_reads_documented_flat_quote_payload(self):
