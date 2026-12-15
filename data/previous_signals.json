@@ -1,39 +1,26 @@
 {
   "schema_version": 2,
-  "session_date": "2026-12-14",
-  "generated_at": "2026-12-14T16:16:10.348512+03:00",
+  "session_date": "2026-12-15",
+  "generated_at": "2026-12-15T16:16:06.845418+03:00",
   "source": "daily_close_recommendations",
   "generation_status": "success",
-  "run_id": "49294899603",
+  "run_id": "49548723725",
   "run_attempt": 1,
-  "commit_sha": "57114cae64f6498906655bfd984550b802345be1",
-  "recommendation_count": 2,
+  "commit_sha": "51c527a7ec909acafbc575145351ee290bc9bc3f",
+  "recommendation_count": 1,
   "signals": [
     {
       "code": "6015",
       "name": "شركة أمريكانا للمطاعم العالمية بي إل سي - شركة أجنبية",
-      "entry": 2.72,
-      "stop": 2.6042856884002688,
-      "target": 2.8935714673995974,
-      "rsi": 55.9999942779541,
-      "date": "2026-12-14",
-      "shares": 13,
-      "value": 35.36,
-      "risk": 1.6565624266280161,
-      "commitment": 35.437834432
-    },
-    {
-      "code": "4147",
-      "name": "شركة اتحاد جروننفلدر سعدي القابضة",
-      "entry": 7.49,
-      "stop": 6.597142993382046,
-      "target": 8.829285509926933,
-      "rsi": 56.95792460758547,
-      "date": "2026-12-14",
-      "shares": 9,
-      "value": 67.41,
-      "risk": 8.314648133686216,
-      "commitment": 67.558382892
+      "entry": 2.7,
+      "stop": 2.582857152393886,
+      "target": 2.875714271409171,
+      "rsi": 54.901956201103744,
+      "date": "2026-12-15",
+      "shares": 73,
+      "value": 197.10000000000002,
+      "risk": 9.399864995634239,
+      "commitment": 197.53385652000003
     }
   ]
 }
